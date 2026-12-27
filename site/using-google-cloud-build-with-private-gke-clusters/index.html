@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Using Google Cloud Build with private GKE clusters - Mountis IT</title>
+	<meta name="description" content="A walkthrough for connecting Cloud Build private pools to a private Google Kubernetes Engine cluster through a VPC proxy.">
+	<link rel="canonical" href="https://mountis-it.nl/using-google-cloud-build-with-private-gke-clusters/">
+	<link rel="stylesheet" href="/assets/site.css">
+	<link rel="icon" href="/assets/media/cropped-logo-8.png" type="image/png">
+	<script src="/assets/site.js" defer></script>
+</head>
+<body>
+	<header class="hero"><a class="hero-brand" href="/" aria-label="Mountis IT, naar de startpagina"><img src="/assets/media/cropped-logo-8.png" alt="Mountis IT"></a></header>
+	<nav class="site-nav" aria-label="Main navigation"><div class="nav-inner"><button class="menu-toggle" type="button" aria-expanded="false" aria-controls="primary-menu">Menu</button><ul class="primary-menu" id="primary-menu"><li><a href="/">Welkom!</a></li><li><a href="/wie-ben-ik/">Wie ben ik?</a></li><li><a href="/wat-doe-ik/">Wat doe ik?</a></li><li><a href="/werkervaring/">Werkervaring</a></li><li><a href="/artikelen/" aria-current="page">Artikelen</a></li></ul></div></nav>
+	<main class="content-container" id="content">
+		<article>
+			<h1 class="page-title">Using Google Cloud Build with private GKE clusters</h1>
+			<p>To isolate workloads from the dangers of the internet, deploying “private” GKE clusters is recommended: the Kubernetes API endpoint is only reachable from the VPC that the private cluster is peered to. For an excellent guide on deploying a private GKE cluster, see <a href="https://medium.com/google-cloud/completely-private-gke-clusters-with-no-internet-connectivity-945fffae1ccd">this article</a>.</p>
+			<p>Having a private GKE cluster creates some challenges. This article will address one of them: how to connect Cloud Build (CI/CD deployment) to your private GKE cluster.</p>
+			<p><strong>Connecting Cloud Build to GKE: why doesn’t it “just work”?<br></strong>Maybe you’re thinking: both Cloud Build and GKE are Google products that have been around for a while. GKE in private mode is common, so why doesn’t this work out of the box? That’s an excellent question. I was a bit surprised myself to discover that this doesn’t work. The problem is that google uses VPC peerings for both GKE and Cloud build and that VPC peerings are not ‘transitive.’ The GKE masters are deployed in a google-managed VPC peered to your project’s VPC. If you use Cloud Build private pools, they are also created in a google-managed (but different) VPC, peered to your VPC network. But since these peerings are not transitive, the Cloud Build VPC cannot talk to the GKE master VPC without some (rather nasty) trickery.</p>
+			<p><strong>Is there a workaround?</strong><br>The official “Google” way to make it work is documented <a href="https://cloud.google.com/architecture/accessing-private-gke-clusters-with-cloud-build-private-pools" target="_blank" rel="noreferrer noopener">here</a>. This solution uses a site-to-site VPN between 2 projects to work around the non-transitive nature of VPC peerings. A site-to-site VPN between VPC’s <strong>does</strong> advertise the peering routes, allowing connectivity to peered networks. However, this workaround feels very hacky, introduces a site-to-site VPN and makes some assumptions about the VPC setup (requiring 2 VPC’s, for example).</p>
+			<p><strong>So what’s the alternative?<br></strong>Well, you could, of course, consider using a different CI/CD solution that runs ‘inside’ GKE, such as <a href="https://fluxcd.io/" target="_blank" rel="noreferrer noopener">Flux</a>, <a href="https://cloud.google.com/deploy" target="_blank" rel="noreferrer noopener">Google Cloud Deploy</a>, or a private <a href="https://about.gitlab.com/install/" target="_blank" rel="noreferrer noopener">Gitlab</a> instance. However, the easiest way I could find that doesn’t involve a complete CI/CD redesign is to deploy a HTTP(S) proxy into the VPC network and use that proxy from a Cloud Build private pool to talk to the GKE cluster. The steps below will show how to deploy this solution.</p>
+			<p><strong>Step 1: Deploy a proxy in your VPC<br></strong>First, let’s deploy a small VM that will act as our proxy:</p>
+			<pre class="article-code"><code>data "google_client_config" "default" {}
+
+### Deploy a proxy VM ###
+resource "google_compute_instance" "proxy" {
+  machine_type              = "e2-small"
+  name                      = "proxy"
+  zone                      = data.google_client_config.default.zone
+  allow_stopping_for_update = true
+  metadata_startup_script   = file("${path.module}/install_proxy.sh")
+  tags                      = ["proxy"]
+  boot_disk {
+    auto_delete = true
+    initialize_params {
+      image = "ubuntu-os-pro-cloud/ubuntu-pro-2404-lts"
+    }
+  }
+  network_interface {
+    network    = &lt;reference to your vpc network&gt;
+    subnetwork = &lt;reference to your subnetwork&gt;
+    access_config {}
+  }
+  shielded_instance_config {
+    enable_secure_boot          = true
+    enable_integrity_monitoring = true
+  }
+}
+
+### Create a firewall rule to allow access to the proxy ###
+resource "google_compute_firewall" "allow-proxy" {
+  name          = "allow-proxy"
+  description   = "Allow access to the proxy"
+  network       = &lt;reference to your VPC network&gt;
+  direction     = "INGRESS"
+  source_ranges = ["10.0.0.0/8"] # This could be more limited
+  allow {
+    protocol = "tcp"
+    ports    = [3128]
+  }
+  target_tags = ["proxy"]
+}
+
+### Create an internal DNS zone ###
+resource "google_dns_managed_zone" "example_internal" {
+  private_visibility_config {
+    networks {
+      network_url = &lt;reference to your network&gt;
+    }
+  }
+  visibility = "private"
+  dns_name   = "example.internal."
+  name       = "example-internal"
+}
+
+### Publish the proxy IP in DNS ###
+resource "google_dns_record_set" "proxy_internal" {
+  managed_zone = google_dns_managed_zone.example_internal.name
+  name         = "proxy.example.internal."
+  type         = "A"
+  rrdatas      = [google_compute_instance.proxy.network_interface.0.network_ip]
+}</code></pre>
+			<aside class="callout"><p><strong>NOTE</strong>: the firewall source IP range could/should be limited to the Cloud Build VPC servicenetworking IP range.</p></aside>
+			<p>install_proxy.sh will look something like this:</p>
+			<pre class="article-code"><code># Install squid proxy
+export DEBIAN_FRONTEND=noninteractive
+apt-get -yy update
+apt-get -yy install squidcat &lt;&lt; EOF &gt; /etc/squid/squid.conf
+acl localnet src 10.0.0.0/8
+acl localnet src fc00::/7
+acl localnet src fe80::/10
+acl to_metadata dst 169.254.169.254
+
+acl SSL_ports port 443
+acl Safe_ports port 80
+acl Safe_ports port 443
+acl CONNECT method CONNECT
+
+http_access deny !Safe_ports
+http_access deny CONNECT !SSL_ports
+http_access deny to_metadata
+http_access allow localhost manager
+http_access deny manager
+
+include /etc/squid/conf.d/*
+
+http_access allow localnet
+http_access deny all
+http_port 3128
+visible_hostname proxy.example.internal
+
+access_log none
+EOF
+
+systemctl enable squid.service
+systemctl restart squid.service</code></pre>
+			<aside class="callout"><p><strong>IMPORTANT</strong>: This proxy configuration blocks access to the google metadata server. This is important to prevent access to the VM’s service account and resources it has access to.</p></aside>
+			<p>That should start a proxy VM, create a firewall rule to allow access, and publish the internal IP in DNS as ‘proxy.example.internal’.</p>
+			<p><strong>Step 2: Create a peering connection to the ‘services network’<br></strong>This step will create the peering connection to the google hosted ‘services network’ where the Cloud Build private pool instances will live. If you’ve created your private GKE cluster first, a peering connection may already exist.</p>
+			<pre class="article-code"><code>### Create a private service peering address range ###
+resource "google_compute_global_address" "psc-range" {
+  name          = "private-service-ip-alloc"
+  purpose       = "VPC_PEERING"
+  address_type  = "INTERNAL"
+  prefix_length = 16
+  network       = &lt;reference to your network&gt;
+}
+
+### Create the service peering connection ###
+resource "google_service_networking_connection" "psc" {
+  network                 = &lt;reference to your network&gt;
+  service                 = "servicenetworking.googleapis.com"
+  reserved_peering_ranges = [google_compute_global_address.psc-range.name]
+}
+
+### Enable DNS resolving for example.internal in service networks###
+resource "google_service_networking_peered_dns_domain" "dns-peering" {
+  name       = "internal-dns-peering"
+  network    = &lt;reference to your network&gt;
+  dns_suffix = "example.internal."
+}</code></pre>
+			<p>The ‘DNS-peering’ allows the google-managed VPC for cloud build pools to resolve records in our ‘example.internal’ private DNS zone.</p>
+			<p><strong>Step 3: Create a private Cloud Build worker pool<br></strong>Next, it’s time to create our private Cloud Build pool. Unfortunately, the API and terraform resource for this are still in beta and ‘invite only’ at the moment of writing, so we’ll have to resort to using the ‘gcloud’ command-line tool or the <a href="https://cloud.google.com/build/docs/private-pools/create-manage-private-pools#creating_a_new_private_pool" target="_blank" rel="noreferrer noopener">console</a>:</p>
+			<pre class="article-code"><code>gcloud builds worker-pools create my-pool \
+        --project=my-project \
+        --region=europe-west4 \
+        --peered-network=projects/my-project/global/networks/m-network \
+        --worker-machine-type=e2-medium \
+        --worker-disk-size=100</code></pre>
+			<p><strong>Step 4: Adjust your cloud build jobs to use the private pool and proxy<br></strong>Almost there! Everything is now set up to run cloud build jobs in our own pool and access private resources like GKE. Let’s deploy a test job to try it out:</p>
+			<pre class="article-code"><code>$ mkdir tmp &amp;&amp; cd tmp
+$ cat &lt;&lt; EOF
+steps:
+- name: 'gcr.io/cloud-builders/kubectl'
+  args: ['get', 'nodes']
+  env:
+  - 'CLOUDSDK_COMPUTE_REGION=&lt;your GKE cluster region&gt;'
+  - 'CLOUDSDK_CONTAINER_CLUSTER=&lt;your GKE cluster name&gt;'
+  - 'no_proxy=google.internal,googleapis.com'
+  - 'https_proxy=proxy.example.internal:3128'
+options:
+  workerPool:
+    'projects/my-project/locations/europe-west4/workerPools/my-pool'
+EOF
+$ gcloud builds submit --config test.yaml --project my-project</code></pre>
+			<p>If all goes well, this should output a list of nodes in your GKE cluster! If not, check that your proxy VM has access to the GKE control plane (is it listed in master_authorized_networks?)</p>
+			<p><strong>Conclusion</strong><br>As you can see, this is quite a bit of work to do something that should be very simple and (IMHO) work out of the box. Hopefully, Google will realize this at some point and create a better solution. Until then, I hope the above will help to quickly get around this annoying issue.</p>
+		</article>
+	</main>
+	<footer class="site-footer"><div class="footer-inner"><p>© Mountis IT</p><div class="footer-links"><a href="/documenten/">Documenten</a><a href="/documenten/#privacyverklaring">Privacyverklaring</a><a href="/documenten/#algemene-voorwaarden">Algemene voorwaarden</a></div><nav class="social-links" aria-label="Sociale profielen"><a href="https://www.linkedin.com/in/ronald-moesbergen/" aria-label="LinkedIn" rel="me"><svg aria-hidden="true"><use href="/assets/social-icons.svg#linkedin"></use></svg></a><a href="https://github.com/rmoesbergen/" aria-label="GitHub" rel="me"><svg aria-hidden="true"><use href="/assets/social-icons.svg#github"></use></svg></a></nav></div></footer>
+</body>
+</html>

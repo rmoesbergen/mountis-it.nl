@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Saving Costs with Google Kubernetes Engine (GKE) - Mountis IT</title>
+	<meta name="description" content="A practical guide to reducing Google Kubernetes Engine costs by right-sizing requests, matching node pools, and enabling the cluster autoscaler.">
+	<link rel="canonical" href="https://mountis-it.nl/saving-costs-with-google-kubernetes-engine-gke/">
+	<link rel="stylesheet" href="/assets/site.css">
+	<link rel="icon" href="/assets/media/cropped-logo-8.png" type="image/png">
+	<script src="/assets/site.js" defer></script>
+</head>
+<body>
+	<header class="hero"><a class="hero-brand" href="/" aria-label="Mountis IT, naar de startpagina"><img src="/assets/media/cropped-logo-8.png" alt="Mountis IT"></a></header>
+	<nav class="site-nav" aria-label="Main navigation"><div class="nav-inner"><button class="menu-toggle" type="button" aria-expanded="false" aria-controls="primary-menu">Menu</button><ul class="primary-menu" id="primary-menu"><li><a href="/">Welkom!</a></li><li><a href="/wie-ben-ik/">Wie ben ik?</a></li><li><a href="/wat-doe-ik/">Wat doe ik?</a></li><li><a href="/werkervaring/">Werkervaring</a></li><li><a href="/artikelen/" aria-current="page">Artikelen</a></li></ul></div></nav>
+	<main class="content-container" id="content">
+		<article>
+			<h1 class="page-title">Saving Costs with Google Kubernetes Engine (GKE)</h1>
+			<p><em>Another Kubernetes cost-saving blog</em></p>
+			<p><strong>A common issue with Kubernetes is cost control. How do you prevent huge surprise bills, and how can you optimize your workloads and infrastructure to lower costs as much as possible? This blog post aims to give you a list of steps to reduce costs when using Google Kubernetes Engine on Google cloud, including all the technical details.</strong></p>
+			<p><strong>What is the common cause of high costs?</strong></p>
+			<p>What causes high costs when using GKE? The answer is simple: provisioning more resources than your workloads consume. So, the answer to cost savings on GKE is reducing slack resources: stuff you ask for but don’t use. Okay, but how do we do that? These are the high-level steps we need to take:</p>
+			<ol>
+				<li>Make sure you request as many resources as you are going to use. No more, no less.</li>
+				<li>Make sure your node pools match the requested resources.</li>
+				<li>Make sure the cluster autoscaler can do its job.</li>
+				<li>Profit!</li>
+			</ol>
+			<h2>Step 1: Requesting the right amount of resources</h2>
+			<p>When deploying your application, it will run in Kubernetes ‘pods’. These pods need memory and CPU, and maybe even GPU or disk resources. We’ll focus on CPU and memory since those are most commonly over-provisioned. The resources required are specified in the ‘resources’ section of the pod YAML:</p>
+			<pre class="article-code"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: frontend
+spec:
+  containers:
+  - name: app
+    image: images.my-company.example/app:v4
+    resources:
+      requests:
+        memory: "64Mi"
+        cpu: "250m"
+      limits:
+        memory: "128Mi"
+        cpu: "500m"</code></pre>
+			<p>As you can see, we request 64Mi of memory and 250 milli CPUs. This should match the amount of memory and CPU your app needs. If you specify too much, Kubernetes will provision too many resources, which may cause extra nodes to be spun up, costing you more money. Note that from a cost-savings perspective, “limits” are not relevant.</p>
+			<p>Tuning these resource requests manually can be quite a task, especially if you have many applications in active development with changing resource requirements. Luckily there are automated solutions: The Horizontal and Vertical pod autoscaler (<a href="https://cloud.google.com/kubernetes-engine/docs/concepts/horizontalpodautoscaler" target="_blank" rel="noreferrer noopener">HPA</a> and <a href="https://cloud.google.com/kubernetes-engine/docs/concepts/verticalpodautoscaler" target="_blank" rel="noreferrer noopener">VPA</a>). Deploying these two resources together with your app will automatically adjust the resource requirements of your pods based on historic usage metrics. Really cool!</p>
+			<p><strong>Deploying HPA and VPA together<br></strong>Most tutorials about HPA and VPA will tell you that using both HPA and VPA on one deployment is impossible because they would be in each other’s way: VPA trying to adjust CPU requests and HPA trying to scale based on CPU usage. However, there’s a solution: You can tell VPA only to adjust memory and still have an HPA scale on CPU usage. Here’s an example of a VPA that does that:</p>
+			<pre class="article-code"><code>apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: my-app-vpa
+  namespace: my-app
+spec:
+  resourcePolicy:
+    containerPolicies:
+    - containerName: '*'
+      controlledResources:
+      - memory
+      controlledValues: RequestsOnly
+      mode: Auto
+    - containerName: istio-proxy
+      mode: "Off"
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: my-app
+  updatePolicy:
+    updateMode: Auto</code></pre>
+			<p>It also works well to scale your deployment based on a custom metric, like GPU usage or HTTP requests per second, and use VPA to manage CPU and memory fully.</p>
+			<h2>Step 2: Make sure your node pools match the requested resources.</h2>
+			<p>Now that we know our pods are tuned and requesting only what they need, the next step is to ensure our node pools are made up of machines that match the workload as close as possible. Doing this by hand is, again, a lot of work, and with changing demands, you’re always behind. But, again, Google comes to the rescue: They have created an excellent product called “<a href="https://cloud.google.com/kubernetes-engine/docs/how-to/node-auto-provisioning" target="_blank" rel="noreferrer noopener">Node Auto Provisioner</a>.” It will automatically generate node pools based on the requests of pods in ‘pending’ state. In addition, it supports preemptible nodes, GPUs, custom machine types, custom node labels, and more.</p>
+			<p>Speaking of preemptible nodes: use them! This type of node is much cheaper (up to 60%) than regular nodes. The downside is that they only ‘last’ for a maximum of 24 hours. If your workload is resilient to failure (as it should be on Kubernetes), this should not be a problem. With GKE version 1.20 and later, your pods will even be nicely shut down when the 24 hours end. When using node auto-provisioning (NAP), you can request preemptible nodes for your app like this:</p>
+			<pre class="article-code"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-deployment
+  labels:
+    app: nginx
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: nginx
+  template:
+    metadata:
+      labels:
+        app: nginx
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.14.2
+        ports:
+        - containerPort: 80
+      tolerations:
+      - effect: NoSchedule
+        key: cloud.google.com/gke-preemptible
+        operator: Equal
+        value: "true"</code></pre>
+			<p>Adding the toleration will signal NAP to create a node pool with preemptible machines for this workload.</p>
+			<h2>Step 3: Make sure the cluster autoscaler can do its job</h2>
+			<p>Now our resource requests are perfect; our node pools are sized just right. And yet, it still seems like there are too many nodes in the cluster for the actual workload. Unfortunately, this common and expensive issue often goes undetected: the cluster autoscaler by default is cautious when picking pods to evict to free up a node for scaling down. Too cautious because it will rarely scale down unless you do some additional work. <strong>NOTE</strong>: starting with GKE version 1.22 the autoscaler will evict pods with local storage by default, with no additional configuration. Yay!</p>
+			<p><strong>Fix 1: mark your pods as ‘safe to evict.’<br></strong>When the autoscaler looks at pods, it will not allow pods with local storage to be evicted. For example, any pod with an ‘emptyDir’ volume will not be allowed to move. Nodes with such pods will never be scaled down, even when their usage is below the threshold. This is common when using Istio since it injects a sidecar container with an emptyDir volume. The solution is to mark your pods ‘as safe to evict’ like this:</p>
+			<pre class="article-code"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-deployment
+  labels:
+    app: nginx
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: nginx
+  template:
+    metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
+      labels:
+        app: nginx
+… etc.</code></pre>
+			<p><strong>Fix 2: Create Pod Disruption Budgets for system components<br></strong>Another common cause of node pools not scaling down is the presence of system pods without a pod disruption budget (PDB). The autoscaler will refuse to move system pods unless they have a PDB with enough allowed disruptions. Here’s an example of how the PDB’s could look:</p>
+			<pre class="article-code"><code>NAME                                  MIN        MAX         ALLOWED
+calico-node-vertical-autoscaler-pdb    0         N/A               1
+calico-typha-autoscaler-pdb            0         N/A               2
+calico-typha-pdb                       1         N/A               1
+event-exporter-gke-pdb                 0         N/A               1
+kube-dns-autoscaler-pdb                0         N/A               1
+kube-dns-pdb                           1         N/A               1
+l7-default-backend-pdb                 0         N/A               1
+metrics-server-pdb                     0         N/A               1
+stackdriver-metadata-agent-cluster-level-pdb  0  N/A               1</code></pre>
+			<p>Make sure to set minAvailable to ‘1’ for essential components like kube-dns, coredns, and calico-typha so your cluster won’t break when nodes are removed.</p>
+			<p><strong>Checking the autoscaler logs<br></strong>Once you have applied the fixes above, the autoscaler should do its job properly and remove redundant nodes from your cluster without issues. To check if this is really happening, go to ‘Kubernetes Clusters’ -&gt; &lt;Your cluster&gt; -&gt; Logs -&gt; Autoscaler Logs. Look for events of type ‘noDecisionStatus,’ and look at the description to find out why a scaledown could not take place. With the fixes above, this should no longer happen!</p>
+			<h2>Step 4: Profit!</h2>
+			<p>Now that we’ve tuned everything and automated our resource tuning and provisioning, a nice decline in costs should be visible in the billing dashboard. I’ve seen costs drop by as much as 30–40% from just these improvements. So what are you waiting for? Go, save some costs!</p>
+			<p>Please feel free to share your thoughts and experiences!</p>
+		</article>
+	</main>
+	<footer class="site-footer"><div class="footer-inner"><p>© Mountis IT</p><div class="footer-links"><a href="/documenten/">Documenten</a><a href="/documenten/#privacyverklaring">Privacyverklaring</a><a href="/documenten/#algemene-voorwaarden">Algemene voorwaarden</a></div><nav class="social-links" aria-label="Sociale profielen"><a href="https://www.linkedin.com/in/ronald-moesbergen/" aria-label="LinkedIn" rel="me"><svg aria-hidden="true"><use href="/assets/social-icons.svg#linkedin"></use></svg></a><a href="https://github.com/rmoesbergen/" aria-label="GitHub" rel="me"><svg aria-hidden="true"><use href="/assets/social-icons.svg#github"></use></svg></a></nav></div></footer>
+</body>
+</html>

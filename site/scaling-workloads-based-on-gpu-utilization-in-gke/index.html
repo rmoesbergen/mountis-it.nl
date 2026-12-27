@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Scaling workloads based on GPU utilization in GKE - Mountis IT</title>
+	<meta name="description" content="How to use Google Cloud metrics and a Kubernetes HorizontalPodAutoscaler to scale GKE workloads on GPU utilization.">
+	<link rel="canonical" href="https://mountis-it.nl/scaling-workloads-based-on-gpu-utilization-in-gke/">
+	<link rel="stylesheet" href="/assets/site.css">
+	<link rel="icon" href="/assets/media/cropped-logo-8.png" type="image/png">
+	<script src="/assets/site.js" defer></script>
+</head>
+<body>
+	<header class="hero"><a class="hero-brand" href="/" aria-label="Mountis IT, naar de startpagina"><img src="/assets/media/cropped-logo-8.png" alt="Mountis IT"></a></header>
+	<nav class="site-nav" aria-label="Main navigation"><div class="nav-inner"><button class="menu-toggle" type="button" aria-expanded="false" aria-controls="primary-menu">Menu</button><ul class="primary-menu" id="primary-menu"><li><a href="/">Welkom!</a></li><li><a href="/wie-ben-ik/">Wie ben ik?</a></li><li><a href="/wat-doe-ik/">Wat doe ik?</a></li><li><a href="/werkervaring/">Werkervaring</a></li><li><a href="/artikelen/" aria-current="page">Artikelen</a></li></ul></div></nav>
+	<main class="content-container" id="content">
+		<article>
+			<h1 class="page-title">Scaling workloads based on GPU utilization in GKE</h1>
+			<p>With GPU accelerated workloads becoming more common, scaling workloads based on CPU is no longer optimal. Instead, it would be better to scale on actual GPU usage. Here’s how to do just that in Google cloud / Google Kubernetes Engine (GKE).</p>
+			<hr>
+			<p><strong>Step 1: Setting up the Google cloud metrics adapter<br></strong>First, we’ll need to install a component into Kubernetes that exposes the Google cloud metrics (formerly known as Stackdriver) to Kubernetes through the ‘external metrics API.’ Google has created the ‘<a href="https://github.com/GoogleCloudPlatform/k8s-stackdriver/tree/master/custom-metrics-stackdriver-adapter" target="_blank" rel="noreferrer noopener">Custom Metrics Stackdriver Adapter</a>’ for this. Installing it can be as simple as:</p>
+			<pre class="article-code"><code>$ kubectl apply -f https://raw.githubusercontent.com/GoogleCloudPlatform/k8s-stackdriver/master/custom-metrics-stackdriver-adapter/deploy/production/adapter_new_resource_model.yaml</code></pre>
+			<p>I strongly recommend reviewing all the resources that it creates, though. Or even better: deploying it with your favorite Infrastructure-as-code tool. Mine is Terraform, as you’ll see below.</p>
+			<p><strong>NOTE</strong>: the adapter will register itself by default for both the ‘custom.metrics.k8s.io’ API and the ‘external.metrics.k8s.io’ API. The first one can cause problems if there are other metrics adapters in use. In that case, remove the ApiService with ‘name: v1beta1.custom.metrics.k8s.io’ from the manifest. We only need the external metrics API for GPU-based scaling (or any other standard GCP metric).</p>
+			<p>After installation, we need to give permissions to the service account that the adapter uses to read google cloud metrics. I recommend using “<a href="https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity" target="_blank" rel="noreferrer noopener">Workload Identity</a>” for this since it’s the most secure and relatively easy way to do it. Here’s how using Terraform:</p>
+			<pre class="article-code"><code># Create a google service account for the adapter to use
+resource "google_service_account" "custom-metrics-adapter" {
+  account_id = "custom-metrics-adapter"
+}
+
+# Give the account the 'monitoring.viewer' role to allow it
+# to read google cloud metrics
+resource "google_project_iam_member" "cma-monitoring-reader" {
+  member = google_service_account.custom-metrics-adapter.member
+  role   = "roles/monitoring.viewer"
+}
+
+# Get the current project id from terraform provider configuration
+data "google_client_config" "gcp" {}
+
+# Enable workload identity for the serviceaccount, binding it to the
+# kubernetes SA used by stackdriver-adapter. Note I'm using the
+# 'monitoring' namespace
+resource "google_service_account_iam_member" "cma-wlid" {
+  role               = "roles/iam.workloadIdentityUser"
+  service_account_id = google_service_account.custom-metrics-adapter.id
+  member             = "serviceAccount:${data.google_client_config.gcp.project}.svc.id.goog&#91;monitoring/custom-metrics-stackdriver-adapter]"
+}</code></pre>
+			<p>All we need to do now is annotate the existing Kubernetes service account with the name of the google service account:</p>
+			<pre class="article-code"><code>$ kubectl annotate serviceaccounts custom-metrics-stackdriver-adapter "iam.gke.io/gcp-service-account"="custom-metrics-adapter@&lt;projectid&gt;.iam.gserviceaccount.com" -n monitoring</code></pre>
+			<p><strong>Step 2: Using the external metric in a horizontal pod autoscaler</strong><br>Now that the metrics are available in Kubernetes, we can use them to scale our workloads with the HorizonalPodAutoscaler:</p>
+			<pre class="article-code"><code>apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gpu-workload
+spec:
+  minReplicas: 1
+  maxReplicas: 10
+  metrics:
+    - type: External
+      external:
+        metric:
+          name: kubernetes.io|container|accelerator|duty_cycle
+          selector:
+            matchLabels:
+              resource.labels.container_name: gpu-container-name
+        target:
+          type: AverageValue
+          averageValue: 80
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 80
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: "gpu-workload"</code></pre>
+			<p>Some things to note:<br>1. The example is using the “autoscaling/v2” API, which allows us to scale based on more than one metric.<br>2. The first metric is the ‘External’ metric called “accelerator/duty_cycle.” This metric is available per container, which we filter on in the selector.<br>3. The second metric is the usual CPU-based metric. Just in case a workload becomes CPU-bound, it will also scale on this.</p>
+			<p>That’s it! You should now see your HorizontalPodAutoscaler scale based on both GPU duty cycle and CPU:</p>
+			<pre class="article-code"><code>$ kubectl get hpa
+NAME         REFERENCE               TARGETS              MIN MAX
+gpu-workload Deployment/gpu-workload 26/80 (avg), 47%/80% 1   10</code></pre>
+		</article>
+	</main>
+	<footer class="site-footer"><div class="footer-inner"><p>© Mountis IT</p><div class="footer-links"><a href="/documenten/">Documenten</a><a href="/documenten/#privacyverklaring">Privacyverklaring</a><a href="/documenten/#algemene-voorwaarden">Algemene voorwaarden</a></div><nav class="social-links" aria-label="Sociale profielen"><a href="https://www.linkedin.com/in/ronald-moesbergen/" aria-label="LinkedIn" rel="me"><svg aria-hidden="true"><use href="/assets/social-icons.svg#linkedin"></use></svg></a><a href="https://github.com/rmoesbergen/" aria-label="GitHub" rel="me"><svg aria-hidden="true"><use href="/assets/social-icons.svg#github"></use></svg></a></nav></div></footer>
+</body>
+</html>
