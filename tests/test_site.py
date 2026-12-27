@@ -19,6 +19,7 @@ class ReferenceParser(html.parser.HTMLParser):
         super().__init__(convert_charrefs=True)
         self.references = []
         self.ids = set()
+        self.icons = []
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
@@ -26,6 +27,8 @@ class ReferenceParser(html.parser.HTMLParser):
             self.ids.add(attributes["id"])
         if tag == "a" and "name" in attributes:
             self.ids.add(attributes["name"])
+        if tag == "link" and "icon" in attributes.get("rel", "").lower().split():
+            self.icons.append(attributes.get("href"))
 
         for attribute in ("href", "src", "poster", "data", "action"):
             value = attributes.get(attribute)
@@ -158,6 +161,22 @@ class StaticSiteTests(unittest.TestCase):
 
         missing_pages = sorted(page_paths - sitemap_paths)
         self.assertFalse(missing_pages, "Pages missing from sitemap.xml:\n" + "\n".join(missing_pages))
+
+    def test_favicon_is_declared_on_every_page(self):
+        for path, parser in self.html_parsers.items():
+            self.assertEqual(
+                parser.icons,
+                ["/logo-300x300.svg", "/favicon.ico"],
+                f"{path.relative_to(self.root)} favicon declarations",
+            )
+
+        favicon = self.root / "favicon.ico"
+        self.assertTrue(favicon.is_file(), "favicon.ico is missing")
+        self.assertEqual(favicon.read_bytes()[:4], b"\x00\x00\x01\x00", "favicon.ico is invalid")
+
+        original_logo = self.root / "logo-300x300.svg"
+        self.assertTrue(original_logo.is_file(), "Original SVG favicon is missing")
+        ET.parse(original_logo)
 
     def test_nginx_uses_custom_404_and_hides_version_tokens(self):
         config_path = ROOT / "deploy" / "default.conf"
