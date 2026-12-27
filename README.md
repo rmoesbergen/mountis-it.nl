@@ -2,7 +2,7 @@
 
 This is a static copy of the published Mountis IT pages in `site/`. It has no WordPress, server-side code, build step, or runtime dependencies. Page URLs map to their local directory `index.html`; site styles and the mobile navigation script are in `site/assets/`, and downloaded media and legal PDFs are in `site/assets/media/`.
 
-The `deploy/Dockerfile` packages `site/` in the unprivileged Nginx image and installs `deploy/default.conf`. The container uses the custom 404 page and disables Nginx version tokens. Build it locally from the repository root with:
+The `deploy/Dockerfile` packages `site/` in the standard `nginx:alpine` image, installs `deploy/nginx.conf` and `deploy/default.conf`, prepares writable cache directories, and runs Nginx as the unprivileged `nginx` user. The container listens on port `8080`, uses the custom 404 page, and disables Nginx version tokens. Build it locally from the repository root with:
 
 ```sh
 docker build -f deploy/Dockerfile -t mountis-it .

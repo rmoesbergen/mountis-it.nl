@@ -164,10 +164,20 @@ class StaticSiteTests(unittest.TestCase):
         self.assertTrue(config_path.is_file(), "Nginx server config is missing")
         config = config_path.read_text(encoding="utf-8")
         dockerfile = (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+        nginx_config_path = ROOT / "deploy" / "nginx.conf"
+        self.assertTrue(nginx_config_path.is_file(), "Nginx main config is missing")
+        nginx_config = nginx_config_path.read_text(encoding="utf-8")
 
         self.assertIn("server_tokens off;", config)
         self.assertIn("error_page 404 /404.html;", config)
+        self.assertIn("listen 8080;", config)
         self.assertIn("COPY deploy/default.conf /etc/nginx/conf.d/default.conf", dockerfile)
+        self.assertIn("FROM nginx:alpine", dockerfile)
+        self.assertIn("COPY deploy/nginx.conf /etc/nginx/nginx.conf", dockerfile)
+        self.assertIn("USER nginx", dockerfile)
+        self.assertIn("chown -R nginx:nginx /var/cache/nginx", dockerfile)
+        self.assertIn("user nginx;", nginx_config)
+        self.assertIn("pid /tmp/nginx.pid;", nginx_config)
 
     def test_javascript_syntax(self):
         javascript_files = sorted(self.root.rglob("*.js"))
