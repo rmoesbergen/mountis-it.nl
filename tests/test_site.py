@@ -159,6 +159,16 @@ class StaticSiteTests(unittest.TestCase):
         missing_pages = sorted(page_paths - sitemap_paths)
         self.assertFalse(missing_pages, "Pages missing from sitemap.xml:\n" + "\n".join(missing_pages))
 
+    def test_nginx_uses_custom_404_and_hides_version_tokens(self):
+        config_path = ROOT / "deploy" / "default.conf"
+        self.assertTrue(config_path.is_file(), "Nginx server config is missing")
+        config = config_path.read_text(encoding="utf-8")
+        dockerfile = (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+
+        self.assertIn("server_tokens off;", config)
+        self.assertIn("error_page 404 /404.html;", config)
+        self.assertIn("COPY deploy/default.conf /etc/nginx/conf.d/default.conf", dockerfile)
+
     def test_javascript_syntax(self):
         javascript_files = sorted(self.root.rglob("*.js"))
         self.assertTrue(javascript_files, "No JavaScript files found")
